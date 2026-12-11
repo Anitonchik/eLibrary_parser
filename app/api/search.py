@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.db import Author, Organization
-from app.parser.browser import BrowserUnavailableError
+from app.parser.browser import BrowserTimeoutError, BrowserUnavailableError
 from app.models.search import (
     AuthorSearchRequest, AuthorSearchResponse, AuthorSelectRequest,
     AuthorSelectResponse,
@@ -21,6 +21,22 @@ def get_author_service(request: Request) -> AuthorService:
     if browser is None:
         raise HTTPException(status_code=503, detail="Браузер не инициализирован")
     return AuthorService(browser)
+
+
+def _clean_error(exc: Exception, action: str) -> str:
+    """Короткое человеческое сообщение вместо стектрейса WebDriver.
+
+    Selenium прикладывает к ошибке десятки строк «(No symbol) [0x...]».
+    Пользователю нужно API, а не внутренности Chrome.
+    """
+    text = str(exc)
+    if "(No symbol)" in text or "Stacktrace:" in text:
+        first_line = text.split("\n", 1)[0].strip()
+        return (
+            f"Ошибка {action}: браузер не ответил ({first_line}). "
+            "Сессия Chrome перезапускается автоматически — повторите запрос"
+        )
+    return f"Ошибка {action} на eLIBRARY: {text}"
 
 
 def _save_author(db: Session, item: dict) -> Author:
@@ -76,10 +92,14 @@ def search_author(body: AuthorSearchRequest, request: Request,
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except BrowserUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BrowserTimeoutError as exc:
+        # Не 502 со стектрейсом Chrome: таймаут рендерера — повторяемая
+        # ситуация (медленная сеть, зависший браузер), а не отказ сервиса.
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Ошибка поиска автора на eLIBRARY: {exc}") from exc
+        raise HTTPException(status_code=502, detail=_clean_error(exc, "поиска автора")) from exc
 
 
 @router.post("/author/select", response_model=AuthorSelectResponse)
@@ -130,8 +150,13 @@ def select_author(body: AuthorSelectRequest, request: Request,
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except BrowserUnavailableError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except BrowserTimeoutError as exc:
+        raise HTTPException(status_code=504, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=502, detail=f"Не удалось выбрать автора и загрузить его публикации: {exc}") from exc
+        raise HTTPException(
+            status_code=502,
+            detail=_clean_error(exc, "выбора автора и загрузки публикаций"),
+        ) from exc

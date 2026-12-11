@@ -26,6 +26,20 @@ class By:
 logger = logging.getLogger(__name__)
 
 
+def _is_browser_timeout(exc: Exception) -> bool:
+    """Таймаут рендерера Chrome (не путать с недоступностью страницы)."""
+    from app.parser.browser import BrowserTimeoutError
+    if isinstance(exc, BrowserTimeoutError):
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in (
+        "timed out receiving message from renderer",
+        "page load timeout",
+        "script timeout",
+        "timeout: timed out",
+    ))
+
+
 # ─────────────────────────────────────────────────────────────────────
 #  DTO: сырая публикация до нормализации
 # ─────────────────────────────────────────────────────────────────────
@@ -398,6 +412,16 @@ class PublicationParser:
                 return True
             except Exception as exc:
                 last_error = exc
+                if _is_browser_timeout(exc):
+                    # Зависший рендерер Chrome: пауза и повтор в новой сессии,
+                    # иначе весь сеанс парсинга «залипает» до перезапуска API.
+                    self.last_failure_reason = "renderer_timeout"
+                    logger.warning(
+                        "Таймаут браузера на %s (попытка %s/%s): %s",
+                        url, attempt + 1, self.MAX_RETRIES, exc,
+                    )
+                    time.sleep(2 * (attempt + 1))
+                    continue
                 self.last_failure_reason = "webdriver_error"
                 logger.warning("Ошибка загрузки %s (попытка %s/%s): %s", url, attempt + 1, self.MAX_RETRIES, exc)
                 if attempt + 1 < self.MAX_RETRIES:

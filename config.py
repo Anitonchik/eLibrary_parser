@@ -18,7 +18,9 @@ class Settings(BaseSettings):
     # Сколько секунд ждать появления подсказки после наведения курсора.
     author_hover_wait: float = 2.0
     browser_headless: bool = True
-    browser_timeout: int = 30
+    # Сколько ждать отрисовки страницы. Если Chrome не укладывается —
+    # таймаут обрабатывается и сессия пересоздаётся, а не ломает поиск.
+    browser_timeout: int = 45
     chrome_binary: str | None = None
     cookies_file: str = 'cookies_login.json'
     app_host: str = '127.0.0.1'

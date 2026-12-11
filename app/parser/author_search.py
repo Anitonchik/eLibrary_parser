@@ -11,6 +11,23 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://www.elibrary.ru"
 
 
+def _is_timeout(exc: Exception) -> bool:
+    """Таймаут браузера нужно пробрасывать, а не глотать в цикле ожидания."""
+    text = str(exc).lower()
+    if any(marker in text for marker in (
+        "timed out receiving message from renderer",
+        "page load timeout",
+        "script timeout",
+        "timeout: timed out",
+    )):
+        return True
+    try:
+        from selenium.common.exceptions import TimeoutException
+        return isinstance(exc, TimeoutException)
+    except ImportError:
+        return False
+
+
 class AuthorSearcher:
     def __init__(self, browser):
         self.browser = browser
@@ -34,14 +51,16 @@ class AuthorSearcher:
             raise ValueError("Введите фамилию или ФИО автора")
 
         driver = self.browser.driver
-        driver.get(f"{BASE_URL}/authors.asp")
+        # Идём через browser.get: он переживает таймаут рендерера и при
+        # необходимости пересоздаёт сессию, вместо падения с 502.
+        self.browser.get(f"{BASE_URL}/authors.asp")
         self._wait_page(driver)
-        fields = driver.find_elements("id", "surname")
+        fields = self._find_form_field(driver, "surname", seconds=10)
         if not fields:
-            # Вариант формы, встречающийся на альтернативной версии страницы.
-            fields = driver.find_elements("name", "surname")
-        if not fields:
-            raise RuntimeError("На eLIBRARY не найдена форма поиска авторов (поле surname)")
+            raise RuntimeError(
+                "На eLIBRARY не найдена форма поиска авторов (поле surname). "
+                "Страница, вероятно, не догрузилась — повторите запрос"
+            )
         name_parts = query.split()
         fields[0].clear()
         fields[0].send_keys(name_parts[0])
@@ -59,14 +78,18 @@ class AuthorSearcher:
         if town:
             self._set_text(driver, "town", town)
 
-        buttons = driver.find_elements(
-            "xpath", "//div[contains(@class,'butred') and contains(.,'Поиск')] | //input[@type='submit']"
-        )
+        buttons = self._find_buttons(driver)
         if not buttons:
-            raise RuntimeError("Не найдена кнопка поиска авторов на eLIBRARY")
+            raise RuntimeError(
+                "Не найдена кнопка поиска авторов на eLIBRARY. "
+                "Страница, вероятно, не догрузилась — повторите запрос"
+            )
         buttons[0].click()
+        # Ждём появления строк результата, а не просто фиксированные 4 секунды:
+        # на медленном канале таблица приходит позже.
         self._wait_page(driver, seconds=4)
-        html = driver.page_source or ""
+        self._wait_for_results(driver, seconds=8)
+        html = self.browser.page_html()
         if self._looks_like_login_page(driver, html):
             raise RuntimeError("Сессия eLIBRARY завершилась. Повторите авторизацию")
         results = self.parse_authors_list(html)
@@ -136,9 +159,11 @@ class AuthorSearcher:
             raise ValueError("Некорректный ID автора")
         path = "author_items.asp" if items else "author_profile.asp"
         url = f"{BASE_URL}/{path}?{urlencode({'authorid': author_id})}"
-        self.browser.driver.get(url)
+        # browser.get обрабатывает таймаут рендерера и вовремя останавливает
+        # загрузку, поэтому «Timed out receiving message from renderer» больше
+        # не превращается в 502 без возможности продолжить работу.
+        html = self.browser.get(url)
         self._wait_page(self.browser.driver)
-        html = self.browser.driver.page_source or ""
         if self._looks_like_login_page(self.browser.driver, html):
             raise RuntimeError("Сессия eLIBRARY завершилась. Повторите авторизацию")
         if self._looks_like_access_error(html):
@@ -146,6 +171,70 @@ class AuthorSearcher:
         if "Страница не найдена" in html:
             raise LookupError(f"Профиль автора {author_id} не найден")
         return html
+
+    # ────────────────────────────────────────────────────────────────
+    #  Ожидание элементов (форма и таблица результатов)
+    # ────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _find_form_field(driver, name: str, seconds: float = 10.0):
+        """Ищет поле формы по id или name, дожидаясь его появления."""
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                fields = driver.find_elements("id", name)
+                if not fields:
+                    # Вариант формы на альтернативной версии страницы.
+                    fields = driver.find_elements("name", name)
+                if fields:
+                    return fields
+            except Exception as exc:
+                if _is_timeout(exc):
+                    raise
+                logger.debug("Ошибка поиска поля %s: %s", name, exc)
+            if time.monotonic() >= deadline:
+                return []
+            time.sleep(0.25)
+
+    @staticmethod
+    def _find_buttons(driver):
+        """Кнопки поиска авторов."""
+        xpath = (
+            "//div[contains(@class,'butred') and contains(.,'Поиск')]"
+            " | //input[@type='submit']"
+            " | //button[@type='submit']"
+        )
+        deadline = time.monotonic() + 5.0
+        while True:
+            try:
+                buttons = driver.find_elements("xpath", xpath)
+                if buttons:
+                    return buttons
+            except Exception as exc:
+                if _is_timeout(exc):
+                    raise
+            if time.monotonic() >= deadline:
+                return []
+            time.sleep(0.25)
+
+    @staticmethod
+    def _wait_for_results(driver, seconds: float = 8.0) -> None:
+        """Ждёт появления строк результата либо явного «не найдено»."""
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                if driver.find_elements("css selector", "tr[id^='a']"):
+                    return
+                if driver.find_elements("css selector", "tr[id^='A']"):
+                    return
+                text = (driver.page_source or "").lower()
+                if "не найдено" in text or "ничего не найдено" in text:
+                    return
+            except Exception as exc:
+                if _is_timeout(exc):
+                    raise
+                return
+            time.sleep(0.25)
 
     @staticmethod
     def _looks_like_login_page(driver, html: str) -> bool:

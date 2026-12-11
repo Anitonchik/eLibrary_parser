@@ -20,6 +20,15 @@ class BrowserUnavailableError(RuntimeError):
     pass
 
 
+class BrowserTimeoutError(RuntimeError):
+    """Chrome не ответил вовремя (таймаут рендерера).
+
+    Это не ошибка авторизации и не «доступ ограничен»: страница могла
+    просто не догрузиться. Такие сбои имеет смысл повторять, а не показывать
+    пользователю стектрейс WebDriver.
+    """
+
+
 class Browser:
     def __init__(self, login: str = "", password: str = "", headless: bool = True,
                  timeout: int = 30, chrome_binary: str | None = None,
@@ -33,6 +42,13 @@ class Browser:
         self.driver: Any | None = None
         self.logged_in = False
         self.lock = threading.RLock()
+        # Сколько последних таймаутов подряд случилось. Зависший рендерер
+        # Chrome не восстанавливается сам, поэтому после серии сбоев сессию
+        # нужно пересоздать, иначе поиск авторов ломается до перезапуска API.
+        self._timeout_streak = 0
+        self.max_timeout_streak = 2
+        # Пауза перед повтором после таймаута рендерера, секунды.
+        self.retry_delay = 1.5
 
     def start(self) -> None:
         if self.driver is not None:
@@ -56,6 +72,10 @@ class Browser:
         options.add_argument("--no-sandbox")
         options.add_argument("--lang=ru-RU")
         options.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+        # Не ждём загрузки всех картинок/баннеров eLIBRARY: нам нужен только
+        # HTML. Иначе page_load_timeout срабатывает на тяжёлых страницах и
+        # поиск авторов падает с «Timed out receiving message from renderer».
+        options.page_load_strategy = "eager"
         try:
             # Selenium Manager сам подбирает драйвер для установленного Chrome.
             self.driver = webdriver.Chrome(options=options)
@@ -68,9 +88,192 @@ class Browser:
             self._load_cookies()
             if self.cookies_file.exists():
                 self.driver.refresh()
+            self._timeout_streak = 0
             logger.info("Браузер запущен")
         except Exception:
             self.close()
+            raise
+
+    # ────────────────────────────────────────────────────────────────
+    #  Навигация с обработкой таймаутов рендерера
+    # ────────────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _is_renderer_timeout(exc: Exception) -> bool:
+        """Отличает таймаут браузера от «настоящих» ошибок драйвера."""
+        try:
+            from selenium.common.exceptions import TimeoutException
+            if isinstance(exc, TimeoutException):
+                return True
+        except ImportError:
+            pass
+        text = str(exc).lower()
+        markers = (
+            "timed out receiving message from renderer",
+            "timeout: timed out",
+            "page load timeout",
+            "script timeout",
+        )
+        return any(marker in text for marker in markers)
+
+    def _stop_loading(self) -> None:
+        """Останавливает загрузку страницы, чтобы не усугублять таймаут."""
+        if self.driver is None:
+            return
+        try:
+            self.driver.execute_script("window.stop();")
+        except Exception:
+            logger.debug("window.stop() недоступен", exc_info=True)
+        try:
+            self.driver.execute_cdp_cmd("Page.stopLoading", {})
+        except Exception:
+            logger.debug("Page.stopLoading недоступен", exc_info=True)
+
+    def _recover_session(self) -> None:
+        """Пересоздаёт сессию Chrome после зависания рендерера.
+
+        Зависший рендерер не оживает сам: последующие вызовы продолжают
+        падать с тем же таймаутом. Поэтому перезапускаем драйвер и заново
+        применяем cookies, чтобы не требовать повторного входа.
+        """
+        logger.warning("Пересоздаю сессию Chrome после таймаута рендерера")
+        with self.lock:
+            if self.driver is not None:
+                try:
+                    self.driver.quit()
+                except Exception:
+                    logger.debug("Ошибка закрытия зависшего драйвера", exc_info=True)
+                finally:
+                    self.driver = None
+            self.logged_in = False
+            self._timeout_streak = 0
+            self.start()
+
+    def get(self, url: str, retries: int = 2) -> str:
+        """Открывает страницу и возвращает её HTML.
+
+        В отличие от прямого ``driver.get``, таймаут рендерера здесь не
+        выбрасывается наружу как 502: страница останавливается, а при
+        необходимости перезагружается в новой сессии.
+        """
+        if self.driver is None:
+            self.start()
+
+        last_error: Exception | None = None
+        for attempt in range(max(1, retries + 1)):
+            driver = self.driver
+            if driver is None:
+                self.start()
+                driver = self.driver
+            try:
+                driver.get(url)
+                self._timeout_streak = 0
+                try:
+                    return driver.page_source or ""
+                except Exception:
+                    # Страница открылась, но DOM ещё не готов — это не таймаут.
+                    logger.debug("page_source недоступен сразу после загрузки", exc_info=True)
+                    return ""
+            except Exception as exc:
+                last_error = exc
+                if not self._is_renderer_timeout(exc):
+                    raise
+                self._timeout_streak += 1
+                logger.warning(
+                    "Таймаут рендерера при открытии %s (попытка %s/%s, серия %s)",
+                    url, attempt + 1, retries + 1, self._timeout_streak,
+                )
+                self._stop_loading()
+                # Пробуем забрать то, что успело отрисоваться.
+                try:
+                    partial = self.driver.page_source if self.driver is not None else ""
+                except Exception:
+                    partial = ""
+                if partial and len(partial) > 500:
+                    logger.info("Использую частично загруженную страницу %s", url)
+                    return partial
+
+                if self._timeout_streak >= self.max_timeout_streak:
+                    self._recover_session()
+                    continue
+                time.sleep(self.retry_delay * (attempt + 1))
+
+        raise BrowserTimeoutError(
+            f"Chrome не ответил при загрузке {url}. "
+            "Проверьте стабильность сети/VPN и повторите запрос"
+        ) from last_error
+
+    # ────────────────────────────────────────────────────────────────
+    #  Делегирование к WebDriver
+    #  PublicationParser умеет работать и с сырым драйвером, и с этой
+    #  обёрткой. Через обёртку он получает обработку таймаутов.
+    # ────────────────────────────────────────────────────────────────
+
+    @property
+    def page_source(self) -> str:
+        return self.page_html()
+
+    @property
+    def title(self) -> str:
+        if self.driver is None:
+            return ""
+        try:
+            return self.driver.title or ""
+        except Exception as exc:
+            if self._is_renderer_timeout(exc):
+                raise BrowserTimeoutError(str(exc)) from exc
+            return ""
+
+    @property
+    def current_url(self) -> str:
+        if self.driver is None:
+            return ""
+        try:
+            return self.driver.current_url or ""
+        except Exception as exc:
+            if self._is_renderer_timeout(exc):
+                raise BrowserTimeoutError(str(exc)) from exc
+            return ""
+
+    def find_elements(self, by, value):
+        if self.driver is None:
+            return []
+        try:
+            return self.driver.find_elements(by, value)
+        except Exception as exc:
+            if self._is_renderer_timeout(exc):
+                raise BrowserTimeoutError(str(exc)) from exc
+            raise
+
+    def find_element(self, by, value):
+        if self.driver is None:
+            raise BrowserUnavailableError("Браузер не запущен")
+        return self.driver.find_element(by, value)
+
+    def execute_script(self, script, *args):
+        if self.driver is None:
+            return None
+        try:
+            return self.driver.execute_script(script, *args)
+        except Exception as exc:
+            if self._is_renderer_timeout(exc):
+                raise BrowserTimeoutError(str(exc)) from exc
+            raise
+
+    def get_log(self, log_type):
+        if self.driver is None:
+            return []
+        return self.driver.get_log(log_type)
+
+    def page_html(self) -> str:
+        """Текущий HTML без повторной навигации."""
+        if self.driver is None:
+            return ""
+        try:
+            return self.driver.page_source or ""
+        except Exception as exc:
+            if self._is_renderer_timeout(exc):
+                raise BrowserTimeoutError(str(exc)) from exc
             raise
 
     def _load_cookies(self) -> None:
@@ -146,7 +349,7 @@ class Browser:
             try:
                 if self.driver is None:
                     self.start()
-                self.driver.get(f"{ELIBRARY_URL}/defaultx.asp")
+                self.get(f"{ELIBRARY_URL}/defaultx.asp")
                 if self.check_login():
                     self.logged_in = True
                     return True
@@ -208,7 +411,7 @@ class Browser:
             if self.driver is None:
                 return self.login()
             try:
-                self.driver.get(f"{ELIBRARY_URL}/defaultx.asp")
+                self.get(f"{ELIBRARY_URL}/defaultx.asp")
                 self.logged_in = self.check_login()
             except Exception:
                 self.logged_in = False

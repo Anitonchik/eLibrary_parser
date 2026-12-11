@@ -25,6 +25,8 @@ from app.models.db import (
 )
 from app.parser.publication_parser import PublicationParser, RawPublication, RawAuthor
 from app.services.name_normalizer import (
+    complete_name,
+    looks_like_person_name,
     normalize_person_name,
     normalize_person_fio,
 )
@@ -214,14 +216,34 @@ class ParseService:
     # ═══════════════════════════════════════════════════════════════
 
     def _author_records(self, raw: RawPublication) -> list[RawAuthor]:
+        """Список авторов публикации без мусорных значений.
+
+        В таблицу авторов не должны попадать диапазоны страниц, годы и
+        прочие обрывки, которые иногда оказываются на месте имени.
+        """
         records = list(getattr(raw, "author_records", None) or [])
-        if records:
-            return records
-        return [
-            RawAuthor(full_name=normalize_person_fio(name) or name)
-            for name in (getattr(raw, "authors", None) or [])
-            if name and name.strip()
-        ]
+        if not records:
+            records = [
+                RawAuthor(full_name=normalize_person_fio(name) or name)
+                for name in (getattr(raw, "authors", None) or [])
+                if name and name.strip()
+            ]
+
+        cleaned: list[RawAuthor] = []
+        seen: set[int] = set()
+        for record in records:
+            name = (record.full_name or "").strip()
+            if not looks_like_person_name(name):
+                if name:
+                    logger.warning("Пропущено невалидное имя автора: %r", name)
+                continue
+            author_id = getattr(record, "elibrary_id", None)
+            if author_id:
+                if author_id in seen:
+                    continue
+                seen.add(author_id)
+            cleaned.append(record)
+        return cleaned
 
     def _sync_authors(self, publication_id: int, raw: RawPublication,
                       main_author: Author) -> None:
@@ -383,17 +405,21 @@ class ParseService:
         короткую форму без имени не применяем.
         """
         last, first, middle = normalize_person_name(full_name)
-        if not last or last == "Unknown":
+        if not last or last == "Unknown" or not looks_like_person_name(full_name):
             return
-        incoming_has_full_first_name = bool(first) and len(first.replace(".", "")) > 1
-        current_has_full_first_name = bool(author.name) and len(author.name.replace(".", "")) > 1
-        if current_has_full_first_name and not incoming_has_full_first_name:
+
+        current = " ".join(
+            x for x in (author.last_name, author.name, author.middle_name) if x
+        )
+        # Не затираем полное ФИО инициалами: «Мошкин Михаил Павлович»
+        # информативнее, чем «МОШКИН М.П.» из карточки статьи.
+        best = complete_name(current, full_name)
+        best_last, best_first, best_middle = normalize_person_name(best)
+        if not best_last or best_last == "Unknown":
             return
-        author.last_name = last
-        if first:
-            author.name = first
-        if middle:
-            author.middle_name = middle
+        author.last_name = best_last
+        author.name = best_first
+        author.middle_name = best_middle
 
     @staticmethod
     def _cache_key(last_name: str | None, name: str | None, middle_name: str | None) -> str:

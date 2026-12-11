@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import or_
 
 from app.database import get_db
+from app.services.analytics_service import AnalyticsService, overview_report
 from app.models.db import (
     Publication, PublicationAuthor, Author, PublicationKeyword, ParsedReference,
 )
@@ -111,47 +112,28 @@ def get_publication(publication_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/authors/{author_id}/analytics")
-def author_analytics(author_id: int, db: Session = Depends(get_db)):
+def author_analytics(
+    author_id: int,
+    years: int = Query(default=10, ge=1, le=100),
+    top: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+):
+    """Аналитика по автору в виде, готовом для построения графиков.
+
+    Возвращает ``datasets`` (подписи + значения для каждой диаграммы),
+    ``charts`` в формате Chart.js и ``summary`` с покрытием данных.
+    """
     author = db.query(Author).filter(Author.author_elibrary_id == author_id).one_or_none()
     if author is None:
         raise HTTPException(status_code=404, detail="Автор не найден в локальной базе")
-    publications = (db.query(Publication).join(PublicationAuthor)
-                    .filter(PublicationAuthor.author_id == author.id).all())
-    years: dict[str, int] = {}
-    journals: dict[str, int] = {}
-    keywords: dict[str, int] = {}
-    citations = 0
-    for pub in publications:
-        if pub.year:
-            years[str(pub.year)] = years.get(str(pub.year), 0) + 1
-        if pub.journal_name:
-            journals[pub.journal_name] = journals.get(pub.journal_name, 0) + 1
-        citations += pub.citations_rinc or 0
-        for link in pub.keywords:
-            word = link.keyword.word
-            keywords[word] = keywords.get(word, 0) + 1
-    coauthors: dict[str, int] = {}
-    pub_ids = [p.id for p in publications]
-    if pub_ids:
-        links = (db.query(PublicationAuthor).filter(
-            PublicationAuthor.publication_id.in_(pub_ids),
-            PublicationAuthor.author_id != author.id,
-        ).all())
-        for link in links:
-            person = db.get(Author, link.author_id)
-            if person:
-                name = " ".join(x for x in (person.last_name, person.name, person.middle_name) if x)
-                coauthors[name] = coauthors.get(name, 0) + 1
-    count = len(publications)
-    return {
-        "author_id": author_id,
-        "author_name": " ".join(x for x in (author.last_name, author.name, author.middle_name) if x),
-        "publications_count": count,
-        "citations_count": citations,
-        "average_citations": round(citations / count, 2) if count else 0,
-        "publications_by_year": dict(sorted(years.items())),
-        "top_journals": sorted(journals.items(), key=lambda x: (-x[1], x[0]))[:10],
-        "top_coauthors": sorted(coauthors.items(), key=lambda x: (-x[1], x[0]))[:10],
-        "top_keywords": sorted(keywords.items(), key=lambda x: (-x[1], x[0]))[:20],
-        "h_index": author.h_index or 0,
-    }
+    service = AnalyticsService(db)
+    return service.author_report(author, years_window=years, top_limit=top)
+
+
+@router.get("/analytics/overview")
+def analytics_overview(
+    top: int = Query(default=10, ge=1, le=50),
+    db: Session = Depends(get_db),
+):
+    """Сводная аналитика по всей базе: общий дашборд."""
+    return overview_report(db, limit=top)

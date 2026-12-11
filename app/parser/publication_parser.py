@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, Tag
 
 from app.parser.author_resolver import AuthorLinkResolver, AuthorRef
-from app.services.name_normalizer import to_cyrillic_name
+from app.services.name_normalizer import looks_like_person_name, to_cyrillic_name
 
 # Selenium is deliberately not imported at module load time. The parser can be
 # unit-tested against HTML fixtures and the API can start without Chrome.
@@ -69,6 +69,7 @@ class RawPublication:
     annotation_en: str = ""       # патенты содержат обе
     authors: List[str] = field(default_factory=list)
     author_records: List[RawAuthor] = field(default_factory=list)
+    supervisors: List[str] = field(default_factory=list)
     affiliations: List[str] = field(default_factory=list)
     # --- журнал ---
     journal_name: str = ""
@@ -160,6 +161,13 @@ def is_issue_value(value: str) -> bool:
     return bool(ISSUE_VALUE_RE.match(text))
 
 
+def _name_cache_key(full_name: str) -> str:
+    """Ключ кэша «ФИО → eLIBRARY ID». Формат совпадает с ParseService."""
+    from app.services.name_normalizer import name_key
+    surname, first, middle = name_key(full_name)
+    return f"{surname}|{first}|{middle}"
+
+
 def normalize_author_name(name: str) -> str:
     """Приводит имя автора к кириллическому виду «Фамилия И.О.»."""
     return to_cyrillic_name(name)
@@ -199,13 +207,16 @@ class PublicationParser:
     def __init__(self, browser, min_delay: float = 2.5,
                  max_delay: float = 4.0, max_retries: int = 3,
                  resolve_author_ids: bool = True,
-                 author_id_cache: Dict[str, int] | None = None):
+                 author_id_cache: Dict[str, int] | None = None,
+                 verify_author_ids: bool = True):
         self.browser = browser
         self.MIN_DELAY = max(0.0, min_delay)
         self.MAX_DELAY = max(self.MIN_DELAY, max_delay)
         self.MAX_RETRIES = max(1, max_retries)
         self.last_failure_reason: str | None = None
         self.resolve_author_ids = resolve_author_ids
+        # Проверять найденный ID по профилю автора (защита от промаха hover).
+        self.verify_author_ids = verify_author_ids
         # Сквозной кэш «ФИО → eLIBRARY ID» на все публикации одного сеанса.
         self.author_id_cache: Dict[str, int] = author_id_cache if author_id_cache is not None else {}
 
@@ -315,6 +326,9 @@ class PublicationParser:
         # 4. Авторы + аффилиации
         raw.authors, raw.affiliations = self._parse_authors(soup)
 
+        # Научные руководители — не соавторы, храним отдельно.
+        raw.supervisors = self._parse_supervisors(soup)
+
         # 4a. eLIBRARY ID каждого автора: наводим курсор на плашку автора.
         #     Фамилии далее везде хранятся кириллицей, а сопоставление
         #     соавторов между статьями идёт по ID профиля, а не по написанию.
@@ -331,9 +345,10 @@ class PublicationParser:
         # 5. Специфичные поля по типу
         self._parse_type_specific(soup, raw)
 
-        # 6. Язык, УДК
-        raw.language = self._find_font_after_label(soup, "Язык:")
+        # 6. Язык, УДК + гарантированные год и язык
+        raw.language = self._parse_language(soup)
         raw.udc = self._find_font_after_label(soup, "УДК:")
+        raw.year = self._ensure_year(soup, raw)
 
         # 7. Ключевые слова
         raw.keywords = self._parse_keywords(soup)
@@ -509,37 +524,72 @@ class PublicationParser:
             return "patent"
         return "unknown"
 
-    def _parse_authors(self, soup: BeautifulSoup) -> tuple:
-        """
-        Авторы: <div style="display: inline-block; white-space: nowrap">
-                  <b><font color="#00008f">КАЧАЛОВ&nbsp;Б.А.</font></b>
-                </div>
-        Аффилиации: <span class="help1 pointer"><font color="#00008f">...</font></span>
+    #: Классы, которыми eLIBRARY помечает плашку автора с подсказкой.
+    AUTHOR_HELP_CLASSES = ("help", "pointer", "help1")
 
-        Возвращает два списка: имена (всегда кириллицей) и аффилиации.
-        Идентификаторы профилей eLIBRARY определяет
-        :class:`app.parser.author_resolver.AuthorLinkResolver` — они требуют
-        наведения курсора и доступны только через браузер.
+    def _parse_authors(self, soup: BeautifulSoup) -> tuple:
+        """Возвращает имена авторов (кириллицей) и аффилиации.
+
+        Плашка автора выглядит так::
+
+            <div style="display:inline-block; white-space:nowrap">
+              <span class="help pointer">
+                <b><font color="#00008f">МОШКИН&nbsp;М.П.</font></b>
+              </span>
+            </div>
+
+        Важно не спутать её с соседними блоками: «Научный руководитель:» и
+        прочие подписи тоже содержат ``div[style*="inline-block"]``. Если
+        брать только по стилю, в авторов попадает служебный текст и потом
+        превращается в «автора 107-115». Поэтому сначала берём только плашки
+        с классом-подсказкой, а более широкий вариант — лишь как резерв.
         """
         authors: List[str] = []
         affiliations: List[str] = []
 
-        # --- авторы ---
-        for div in soup.find_all(
-            "div", style=re.compile(r"display:\s*inline-block.*white-space:\s*nowrap")
-        ):
-            font = div.find("font", color="#00008f")
-            if font:
-                name = normalize_author_name(clean_text(font.get_text()))
-                if name and name not in authors:
-                    authors.append(name)
+        def add(name: str) -> None:
+            cleaned = normalize_author_name(name)
+            if cleaned and looks_like_person_name(cleaned) and cleaned not in authors:
+                authors.append(cleaned)
 
-        # Резервный вариант: ссылки на профили авторов, если изменился inline-block.
+        # --- 1. Плашки авторов с классом подсказки (основной вариант) ---
+        plate_divs = soup.find_all(
+            "div", style=re.compile(r"display:\s*inline-block.*white-space:\s*nowrap")
+        )
+        for div in plate_divs:
+            span = div.find("span", class_=lambda c: c and any(
+                token in (c if isinstance(c, list) else [c]) for token in self.AUTHOR_HELP_CLASSES
+            ))
+            font = div.find("font", color="#00008f")
+            if font is None:
+                continue
+            # Плашка должна быть либо с классом-подсказкой, либо без
+            # посторонних подписей внутри самого div.
+            own_text = clean_text(div.get_text())
+            if span is None:
+                own_text_without_name = own_text.replace(clean_text(font.get_text()), "").strip()
+                if own_text_without_name:
+                    # «Научный руководитель: ИВАНОВ И.И.» — это не плашка автора.
+                    continue
+            # Подпись «Научный руководитель:» может стоять в родительской
+            # ячейке, а плашка внутри неё. Такой автор — не соавтор.
+            if self._is_supervisor_plate(div, own_text):
+                continue
+            add(font.get_text())
+
+        # --- 2. Авторы с известным профилем (ссылка уже в разметке) ---
         if not authors:
-            for anchor in soup.find_all("a", href=re.compile(r"author_profile\.asp\?authorid=\d+", re.I)):
-                name = normalize_author_name(clean_text(anchor.get_text()))
-                if name and name not in authors:
-                    authors.append(name)
+            for anchor in soup.find_all(
+                "a", href=re.compile(r"author_(?:profile|items)\.asp\?(?:authorid|id)=\d+", re.I)
+            ):
+                add(anchor.get_text())
+
+        # --- 3. Резерв: любой inline-block с шрифтом #00008f ---
+        if not authors:
+            for div in plate_divs:
+                font = div.find("font", color="#00008f")
+                if font is not None:
+                    add(font.get_text())
 
         # --- аффилиации ---
         for span in soup.find_all("span", class_="help1"):
@@ -551,22 +601,99 @@ class PublicationParser:
 
         return authors, affiliations
 
+    #: Подписи, после которых имя — руководитель, а не автор.
+    SUPERVISOR_LABELS = (
+        "научный руководитель", "научный консультант", "консультант:",
+        "руководитель:", "науч. рук",
+    )
+
+    def _is_supervisor_plate(self, plate: Tag, own_text: str) -> bool:
+        """Проверяет, что плашка относится к руководителю, а не к автору."""
+        cell = plate.find_parent("td") or plate.find_parent("tr") or plate.parent
+        if cell is None:
+            return False
+        context = clean_text(cell.get_text(" "))
+        # Убираем сам текст плашки, чтобы осталась только подпись.
+        context = context.replace(own_text, " ").lower()
+        return any(label in context for label in self.SUPERVISOR_LABELS)
+
+    def _parse_supervisors(self, soup: BeautifulSoup) -> List[str]:
+        """Научные руководители и консультанты (отдельно от авторов).
+
+        eLIBRARY выводит их подписью «Научный руководитель:», и это не
+        соавторство: если смешать их с авторами, у публикации появляется
+        лишний «автор», а у человека — чужие статьи в аналитике.
+        """
+        supervisors: List[str] = []
+        for node in soup.find_all(
+            string=re.compile(r"Научный\s+руководитель|Научный\s+консультант|Консультант\s*:", re.I)
+        ):
+            container = node.find_parent("td") or node.find_parent("div") or node.parent
+            if container is None:
+                continue
+            font = container.find("font", color="#00008f")
+            if font is None:
+                continue
+            name = normalize_author_name(clean_text(font.get_text()))
+            if name and looks_like_person_name(name) and name not in supervisors:
+                supervisors.append(name)
+        return supervisors
+
     def _resolve_author_ids(self, names: List[str],
                             cache: Dict[str, int] | None = None,
                             details: Dict[str, "AuthorRef"] | None = None) -> Dict[str, int]:
-        """Определяет eLIBRARY ID каждого автора через наведение на плашку."""
+        """Определяет eLIBRARY ID каждого автора.
+
+        Три источника, от дешёвого к дорогому:
+
+        1. кэш сеанса «ФИО → ID» — заполняется при разборе предыдущих статей;
+        2. наведение курсора на плашку автора (основной способ);
+        3. поиск ссылки на профиль в уже загруженном DOM.
+
+        Найденные ID проверяются по профилю автора: подсказка может
+        относиться к соседнему соавтору, и тогда к публикации привязался бы
+        чужой профиль. Неподтверждённые ID отбрасываются — автор сохранится
+        по кириллическому ФИО.
+        """
         if not names:
             return {}
-        try:
-            resolver = AuthorLinkResolver(
-                self.browser,
-                hover_wait=self.HOVER_WAIT,
-                pause_between=self.HOVER_PAUSE,
-            )
-            return resolver.resolve(names, cache=cache, details=details)
-        except Exception as exc:
-            logger.warning("Не удалось определить ID авторов: %s", exc)
-            return {}
+
+        resolved: Dict[str, int] = {}
+
+        # 1. Из кэша сеанса: не наводим курсор повторно на тех же людей.
+        if cache:
+            for name in names:
+                key = _name_cache_key(name)
+                if key in cache:
+                    resolved[name] = cache[key]
+
+        # 2-3. Наведение и статические ссылки.
+        pending = [name for name in names if name not in resolved]
+        if pending:
+            try:
+                resolver = AuthorLinkResolver(
+                    self.browser,
+                    hover_wait=self.HOVER_WAIT,
+                    pause_between=self.HOVER_PAUSE,
+                )
+                found = resolver.resolve(pending, cache=cache, details=details)
+            except Exception as exc:
+                logger.warning("Не удалось определить ID авторов: %s", exc)
+                found = {}
+
+            if found and self.verify_author_ids:
+                try:
+                    found = resolver.verify_by_profile(found, pending)
+                except Exception as exc:
+                    logger.warning("Проверка ID по профилям не удалась: %s", exc)
+            resolved.update(found)
+
+        # Обновляем кэш сеанса подтверждёнными значениями.
+        if cache is not None:
+            for name, author_id in resolved.items():
+                cache[_name_cache_key(name)] = author_id
+
+        return resolved
 
     def _build_author_records(self, names: List[str], ids: Dict[str, int],
                               details: Dict[str, "AuthorRef"] | None = None) -> List[RawAuthor]:
@@ -689,6 +816,70 @@ class PublicationParser:
             raw.issue = ""
         if raw.pages and not is_pages_value(raw.pages):
             raw.pages = ""
+
+    #: Значения поля «Язык:», которые встречаются на eLIBRARY.
+    LANGUAGE_VALUES = (
+        "русский", "английский", "немецкий", "французский", "испанский",
+        "китайский", "японский", "итальянский", "польский", "украинский",
+        "казахский", "белорусский", "турецкий", "корейский", "арабский",
+        "russian", "english", "german", "french", "spanish", "chinese",
+    )
+
+    def _parse_language(self, soup: BeautifulSoup) -> str:
+        """Язык публикации. Есть почти у всех типов — но не ломаемся без него."""
+        candidates = [
+            self._find_font_after_label(soup, "Язык:"),
+            self._find_font_after_label(soup, "Язык публикации:"),
+        ]
+        for value in candidates:
+            text = clean_text(value)
+            if not text:
+                continue
+            # Иногда в ячейку попадает соседняя подпись.
+            if self._is_label_text(text):
+                continue
+            lowered = text.lower()
+            for known in self.LANGUAGE_VALUES:
+                if lowered.startswith(known) or known.startswith(lowered):
+                    return text[:100]
+            if len(text) <= 30:
+                return text[:100]
+        return ""
+
+    def _ensure_year(self, soup: BeautifulSoup, raw: RawPublication) -> int:
+        """Год публикации: пробуем все разумные источники по очереди.
+
+        Раньше год брался из общего текста таблицы и терялся, если блок
+        специфичных полей не совпал по ширине. Здесь перебираем подписи,
+        метатеги и свободный текст, а найденное значение проверяем на
+        правдоподобность.
+        """
+        if raw.year and 1800 <= raw.year <= 2100:
+            return raw.year
+
+        for label in (
+            "Год:", "Год публикации:", "Год издания:", "Год выпуска:",
+            "Дата публикации:", "Дата издания:",
+        ):
+            value = self._extract_from_own_cell(soup, label) or \
+                self._find_font_after_label(soup, label)
+            year = extract_year(value)
+            if 1800 <= year <= 2100:
+                return year
+
+        # Метатеги карточки.
+        for meta in soup.find_all("meta"):
+            name = (meta.get("name") or meta.get("property") or "").lower()
+            if any(token in name for token in ("date", "year", "citation_publication")):
+                year = extract_year(meta.get("content") or "")
+                if 1800 <= year <= 2100:
+                    return year
+
+        # Свободный текст: «2024. Т. 60. № 2. С. 526-535.»
+        text = clean_text(soup.get_text(" "))
+        for match in re.finditer(r"\b(19[5-9]\d|20[0-4]\d)\b", text):
+            return int(match.group(1))
+        return raw.year or 0
 
     def _parse_keywords(self, soup: BeautifulSoup) -> List[str]:
         """<a href="/keyword_items.asp?id=...">СТОИМОСТНАЯ ОЦЕНКА</a>"""

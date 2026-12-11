@@ -141,7 +141,7 @@ def test_hover_result_is_cached_between_publications():
 
 
 def test_duplicate_author_at_two_indexes_gives_one_record(tmp_path):
-    """Один и тот же человек как автор и как научный руководитель."""
+    """Один и тот же человек в двух написаниях — одна запись автора."""
     engine = create_engine(f"sqlite:///{tmp_path / 'dup.db'}")
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine, expire_on_commit=False)()
@@ -152,15 +152,17 @@ def test_duplicate_author_at_two_indexes_gives_one_record(tmp_path):
         _StaticOnlyDriver(html), min_delay=0, max_delay=0,
         max_retries=1, resolve_author_ids=False,
     ).parse_publication(74042349)
-    assert raw.authors == ["Станова А.К.", "Мошкин М.П."]
+    # Научный руководитель — не автор публикации, он хранится отдельно.
+    assert raw.authors == ["Станова А.К."]
+    assert raw.supervisors == ["Мошкин М.П."]
 
     from app.parser.publication_parser import RawAuthor
 
     raw.author_records = [
         RawAuthor("Станова Алия Константиновна", 111222),
         RawAuthor("Мошкин Михаил Павлович", 333444),
-        # Второе вхождение того же человека (научный руководитель).
-        RawAuthor("Мошкин М.П.", 333444),
+        # Тот же человек в другой форме записи внутри той же публикации.
+        RawAuthor("МОШКИН М.П.", 333444),
     ]
 
     class Parser:

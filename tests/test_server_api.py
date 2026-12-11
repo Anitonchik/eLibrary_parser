@@ -176,3 +176,80 @@ def test_login_reports_missing_selenium_as_service_unavailable(monkeypatch):
         response = client.post("/api/auth/login")
         assert response.status_code == 503
         assert "Selenium" in response.json()["detail"]
+
+
+def test_analytics_endpoints_return_chart_json(db_session_factory):
+    """Эндпоинты аналитики отдают JSON, пригодный для графиков."""
+    from app.models.db import Author, Publication, PublicationAuthor
+
+    factory = db_session_factory
+
+    def override_db():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    db = factory()
+    author = Author(author_elibrary_id=4242, last_name="Мошкин",
+                    name="Михаил", middle_name="Павлович")
+    db.add(author)
+    db.commit()
+    for index, year in enumerate((2020, 2021, 2021), start=1):
+        publication = Publication(
+            elibrary_id=9000 + index, name=f"Статья {index}",
+            type="journal_article", language="русский", year=year,
+            citations_rinc=index, journal_name="Журнал",
+        )
+        db.add(publication)
+        db.flush()
+        db.add(PublicationAuthor(publication_id=publication.id,
+                                 author_id=author.id, author_order=1))
+    db.commit()
+    db.close()
+
+    main.app.dependency_overrides[get_db] = override_db
+    try:
+        with TestClient(main.app) as client:
+            response = client.get("/api/authors/4242/analytics")
+            assert response.status_code == 200, response.text
+            payload = response.json()
+
+            # Новый формат: готовые датасеты для диаграмм.
+            assert "datasets" in payload and "charts" in payload
+            by_year = payload["datasets"]["publications_by_year"]
+            assert by_year["labels"] == ["2020", "2021"]
+            assert by_year["values"] == [1, 2]
+            # Старые поля сохранены для совместимости.
+            assert payload["citations_count"] == 6
+            assert payload["publications_by_year"] == {"2020": 1, "2021": 2}
+
+            overview = client.get("/api/analytics/overview")
+            assert overview.status_code == 200, overview.text
+            assert overview.json()["summary"]["publications_count"] == 3
+
+            schema = client.get("/openapi.json").json()["paths"]
+            assert "/api/analytics/overview" in schema
+            assert "/api/authors/{author_id}/analytics" in schema
+    finally:
+        main.app.dependency_overrides.pop(get_db, None)
+
+
+def test_analytics_unknown_author_is_404(db_session_factory):
+    factory = db_session_factory
+
+    def override_db():
+        db = factory()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    main.app.dependency_overrides[get_db] = override_db
+    try:
+        with TestClient(main.app) as client:
+            response = client.get("/api/authors/777777/analytics")
+            assert response.status_code == 404
+    finally:
+        main.app.dependency_overrides.pop(get_db, None)

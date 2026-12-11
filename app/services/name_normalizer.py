@@ -303,6 +303,82 @@ def to_cyrillic_name(full_name: str) -> str:
 #  Разбор ФИО на фамилию / имя / отчество
 # ─────────────────────────────────────────────────────────────────────
 
+#: Признаки того, что «имя» на самом деле не имя, а служебный текст.
+_NAME_JUNK_RUN_RE = re.compile(
+    r"\b(С|Pp|P|Стр|Pages?)\.?\s*\d|\b\d+\s*[-–—]\s*\d+\b|"
+    r"\b(19|20)\d{2}\b|\b[Тт]\.\s*\d|№|ISBN|DOI|EDN|eLIBRARY",
+    re.I,
+)
+
+
+def looks_like_person_name(value: str) -> bool:
+    """Похоже ли значение на ФИО человека, а не на обрывок библиографии.
+
+    В БД попадали «авторы» вида «107-115» и «38-45» — это диапазоны страниц,
+    вытащенные не из того места разметки. Такие значения нельзя сохранять:
+    они ломают и список соавторов, и аналитику.
+    """
+    text = (value or "").replace("\xa0", " ").strip()
+    if not text or len(text) > 150:
+        return False
+    if _NAME_JUNK_RUN_RE.search(text):
+        return False
+
+    tokens = [token for token in re.split(r"\s+", text) if token]
+    if not tokens:
+        return False
+    # Хотя бы одно слово должно выглядеть как фамилия: 2+ буквы.
+    surname = re.sub(r"[^\w\-]", "", tokens[0])
+    if len(re.sub(r"[^A-Za-zА-Яа-яЁё]", "", surname)) < 2:
+        return False
+    # Слов должно быть немного: «Фамилия И.О.» или полное ФИО.
+    meaningful = sum(
+        1 for token in tokens
+        if re.search(r"[A-Za-zА-Яа-яЁё]", token)
+    )
+    if meaningful == 0 or meaningful > 4:
+        return False
+    return True
+
+
+def is_valid_author_name(value: str) -> bool:
+    """Псевдоним :func:`looks_like_person_name` для читаемости в вызовах."""
+    return looks_like_person_name(value)
+
+
+def complete_name(short_name: str, full_name: str) -> str:
+    """Выбирает более полное написание ФИО.
+
+    «МОШКИН М.П.» и «Мошкин Михаил Павлович» — один человек. Хранить нужно
+    полную форму: она пригодна и для отображения, и для сопоставления.
+    Но имя из подсказки не должно затирать более полное уже сохранённое.
+    """
+    left = (short_name or "").strip()
+    right = (full_name or "").strip()
+    if not right:
+        return left
+    if not left:
+        return right
+    if not looks_like_person_name(right):
+        return left
+    if not looks_like_person_name(left):
+        return right
+
+    def score(value: str) -> tuple[int, int]:
+        _surname, first, middle = split_full_name(value)
+
+        def length(part: str | None) -> int:
+            """Длина имени без точек: «М.» — инициал, «Михаил» — имя."""
+            return len(re.sub(r"[^A-Za-zА-Яа-яЁё]", "", part or ""))
+
+        words = len([p for p in value.replace(".", " ").split() if p])
+        # Полное имя/отчество весомее инициалов.
+        fullness = (1 if length(first) > 1 else 0) + (1 if length(middle) > 1 else 0)
+        return fullness, words
+
+    return right if score(right) > score(left) else left
+
+
 def split_full_name(full_name: str) -> tuple[str, str | None, str | None]:
     """Разбивает ФИО на фамилию, имя и отчество.
 
@@ -366,6 +442,38 @@ def name_key(full_name: str) -> tuple[str, str, str]:
     """Ключ сопоставления: фамилия + первые буквы имени и отчества."""
     surname, first, middle = split_full_name(full_name)
     return surname.lower(), _initial(first), _initial(middle)
+
+
+def surname_matches(left: str, right: str) -> bool:
+    """Сравнивает фамилии с учётом окончаний и алфавита.
+
+    «Мошкин»/«Мошкина», «Gerlinskaya»/«Герлинская» — одна и та же фамилия
+    в разных формах. Для проверки профиля нужен именно такой мягкий вариант:
+    строгое равенство здесь даёт ложные отказы.
+    """
+    def normalize(value: str) -> str:
+        text = to_cyrillic_name(value or "").lower().replace("ё", "е")
+        return re.sub(r"[^a-zа-я\-]", "", text)
+
+    left_key = normalize(left)
+    right_key = normalize(right)
+    if not left_key or not right_key:
+        return False
+    if left_key == right_key:
+        return True
+    # Отбрасываем типичные родовые окончания: -а/-я, -ий/-ый, -ов/-ев.
+    for suffix in ("а", "я", "ий", "ый", "ой", "ova", "ев", "ов"):
+        if len(left_key) > 4 and left_key.endswith(suffix):
+            left_key = left_key[: -len(suffix)]
+            break
+    for suffix in ("а", "я", "ий", "ый", "ой", "ova", "ев", "ов"):
+        if len(right_key) > 4 and right_key.endswith(suffix):
+            right_key = right_key[: -len(suffix)]
+            break
+    return left_key == right_key or (
+        len(left_key) >= 4 and len(right_key) >= 4
+        and (left_key.startswith(right_key) or right_key.startswith(left_key))
+    )
 
 
 def names_are_same_person(left: str, right: str) -> bool:

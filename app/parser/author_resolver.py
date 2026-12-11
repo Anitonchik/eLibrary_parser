@@ -30,6 +30,7 @@ from app.services.name_normalizer import (
     has_cyrillic,
     name_key,
     split_full_name,
+    surname_matches,
     to_cyrillic_name,
     transliterate_word,
 )
@@ -52,7 +53,8 @@ const nodes = document.querySelectorAll('a[href]');
 for (let i = 0; i < nodes.length; i++) {
   const a = nodes[i];
   const href = a.getAttribute('href') || '';
-  if (!/author_profile\.asp|author_items\.asp/i.test(href)) continue;
+  const onclick = a.getAttribute('onclick') || '';
+  if (!/author_profile\.asp|author_items\.asp|authorid=|show_author/i.test(href + ' ' + onclick)) continue;
   let container = '';
   let p = a.parentElement;
   for (let j = 0; j < 8 && p; j++) {
@@ -297,6 +299,17 @@ class AuthorLinkResolver:
                 details[name] = self._make_ref(name, link)
             unresolved = [name for name in names if name not in result]
 
+        # 2a. Ссылки, которые появились в DOM после наведений.
+        unresolved = [name for name in names if name not in result]
+        if unresolved:
+            for name, link in self._match_static(self._collect_links(), unresolved):
+                if name in result:
+                    continue
+                result[name] = link["author_id"]
+                cache[self._cache_key(name)] = link["author_id"]
+                details[name] = self._make_ref(name, link)
+            unresolved = [name for name in names if name not in result]
+
         # 3. Жадное сопоставление, если подсказка не содержит фамилии.
         if unresolved:
             remaining_ids = [link for link in self._collect_links()
@@ -310,6 +323,84 @@ class AuthorLinkResolver:
                 "Определены eLIBRARY ID для %s из %s авторов", len(result), len(names)
             )
         return result
+
+    def verify_by_profile(self, resolved: Dict[str, int],
+                          names: List[str] | None = None) -> Dict[str, int]:
+        """Проверяет найденные ID по профилю автора.
+
+        Наведение курсора может промахнуться: подсказка принадлежит соседнему
+        автору. Тогда к публикации привязывается чужой профиль. Здесь ID
+        подтверждается по странице ``author_profile.asp`` — фамилия в профиле
+        должна совпасть с фамилией автора из карточки.
+
+        Подтверждённые ID возвращаются; неподтверждённые отбрасываются, и
+        автор сохранится по ФИО, а не с чужим ID.
+        """
+        if not resolved or self.driver is None:
+            return dict(resolved)
+
+        verified: Dict[str, int] = {}
+        confirmed_surnames: dict[int, str] = {}
+        profile_cache: dict[int, str] = {}
+
+        for name, author_id in resolved.items():
+            profile_surname = confirmed_surnames.get(author_id, "")
+            if not profile_surname:
+                try:
+                    profile_surname = self._profile_surname(author_id)
+                except Exception:
+                    self.logger.debug(
+                        "Не удалось проверить профиль %s", author_id, exc_info=True
+                    )
+                    # Проверка недоступна — доверяем результату наведения.
+                    verified[name] = author_id
+                    continue
+                confirmed_surnames[author_id] = profile_surname
+                profile_cache[author_id] = profile_surname
+
+            if not profile_surname:
+                verified[name] = author_id
+                continue
+
+            surname, _first, _middle = split_full_name(name)
+            if not surname:
+                verified[name] = author_id
+                continue
+            if surname_matches(surname, profile_surname):
+                verified[name] = author_id
+            else:
+                self.logger.info(
+                    "Профиль %s относится к «%s», а не к «%s» — ID отброшен",
+                    author_id, profile_surname, name,
+                )
+        return verified
+
+    def _profile_surname(self, author_id: int) -> str:
+        """Фамилия из профиля автора (первое слово заголовка профиля)."""
+        from bs4 import BeautifulSoup
+
+        url = f"https://www.elibrary.ru/author_profile.asp?authorid={int(author_id)}"
+        if hasattr(self.driver, "get"):
+            self.driver.get(url)
+        source = ""
+        try:
+            source = self.driver.page_source or ""
+        except Exception:
+            source = ""
+        if not source:
+            return ""
+        soup = BeautifulSoup(source, "html.parser")
+        for selector in (".bigtext", "h1", "h2", "title"):
+            node = soup.select_one(selector)
+            if node is None:
+                continue
+            text = re.sub(r"\s+", " ", node.get_text(" ", strip=True)).strip()
+            if not text or "elibrary" in text.lower():
+                continue
+            surname, _first, _middle = split_full_name(text)
+            if surname and surname != "Unknown":
+                return surname
+        return ""
 
     @staticmethod
     def _make_ref(name: str, link: dict) -> AuthorRef:
@@ -338,7 +429,13 @@ class AuthorLinkResolver:
         for item in links:
             if not isinstance(item, dict):
                 continue
-            author_id = _parse_href_id(str(item.get("href") or ""))
+            raw = str(item.get("href") or "")
+            author_id = _parse_href_id(raw)
+            if author_id is None:
+                # id может лежать в onclick="...show_author(12345)..."
+                match = re.search(r"authorid=(\d+)|show_author\((\d+)\)", raw, re.I)
+                if match:
+                    author_id = int(match.group(1) or match.group(2))
             if author_id is None or author_id <= 0:
                 continue
             collected.append({

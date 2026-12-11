@@ -111,8 +111,12 @@ class AnalyticsService:
             "author": {
                 "author_id": author.author_elibrary_id,
                 "author_name": self._full_name(author),
+                "is_selected_author": True,
             },
             "summary": summary,
+            # Готовые блоки экрана аналитики по ТЗ: карточка показателей,
+            # график динамики, таблицы топов. Фронтенду остаётся отрисовать.
+            "widgets": self.build_widgets(author, publications, charts, summary),
             "datasets": datasets,
             "charts": {chart.key: chart.to_chartjs() for chart in charts if chart.labels},
             # Пустой список подскажет фронтенду, что рисовать нечего.
@@ -144,6 +148,170 @@ class AnalyticsService:
             "top_journals": pairs("top_journals"),
             "top_coauthors": pairs("top_coauthors"),
             "top_keywords": pairs("top_keywords"),
+        }
+
+    # ────────────────────────────────────────────────────────────────
+    #  Блоки экрана аналитики
+    # ────────────────────────────────────────────────────────────────
+
+    def build_widgets(self, author: Author, publications: list[Publication],
+                      charts: list[ChartSeries], summary: dict) -> dict:
+        """Три блока ТЗ в готовом для отрисовки виде.
+
+        ``metrics`` — карточка библиометрических показателей;
+        ``publication_dynamics`` — график динамики по годам (с накопительным
+        итогом); ``top_coauthors`` / ``top_journals`` — таблицы.
+        Везде указано, по какому автору посчитано, чтобы нельзя было
+        перепутать данные разных авторов на одном дашборде.
+        """
+        by_key = {chart.key: chart for chart in charts}
+        author_info = {
+            "author_id": author.author_elibrary_id,
+            "author_name": self._full_name(author),
+            "is_selected_author": True,
+        }
+        return {
+            "author": author_info,
+            "metrics": self.build_metrics(author, publications, summary),
+            "publication_dynamics": self.build_dynamics(
+                by_key.get("publications_by_year"), by_key.get("citations_by_year")
+            ),
+            "top_coauthors": self.build_table(
+                "top_coauthors", "Топ соавторов", by_key.get("top_coauthors"),
+                columns=("coauthor", "publications"),
+            ),
+            "top_journals": self.build_table(
+                "top_journals", "Топ журналов", by_key.get("top_journals"),
+                columns=("journal", "publications"),
+            ),
+            "top_keywords": self.build_table(
+                "top_keywords", "Ключевые слова", by_key.get("top_keywords"),
+                columns=("keyword", "publications"),
+            ),
+        }
+
+    def build_metrics(self, author: Author, publications: list[Publication],
+                      summary: dict) -> dict:
+        """Карточка общих библиометрических показателей.
+
+        ``value`` — то, что показывается крупно, ``hint`` — пояснение. Для
+        показателей, которых нет в карточках, значение ``None`` и
+        ``available: false``: ноль и «нет данных» — разные вещи.
+        """
+        coverage = summary.get("coverage", {})
+        total = summary.get("publications_count", 0)
+        years_covered = 0
+        if summary.get("first_year") and summary.get("last_year"):
+            years_covered = summary["last_year"] - summary["first_year"] + 1
+
+        def card(key: str, title: str, value, hint: str,
+                 available: bool = True, unit: str = "") -> dict:
+            return {
+                "key": key, "title": title, "value": value, "hint": hint,
+                "unit": unit, "available": available,
+            }
+
+        cards = [
+            card("publications_count", "Публикаций", total,
+                 "Всего сохранённых работ автора"),
+            card("citations_count", "Цитирований", summary.get("citations_count", 0),
+                 "Суммарно по РИНЦ в загруженных карточках"),
+            card("h_index", "Индекс Хирша", summary.get("h_index", 0),
+                 "Рассчитан по загруженным публикациям"),
+            card("average_citations", "Цитирований на работу",
+                 summary.get("average_citations", 0), "Среднее по публикациям"),
+            card("first_year", "Первая публикация", summary.get("first_year"),
+                 "Год самой ранней работы",
+                 available=bool(summary.get("first_year"))),
+            card("last_year", "Последняя публикация", summary.get("last_year"),
+                 "Год самой свежей работы",
+                 available=bool(summary.get("last_year"))),
+            card("active_years", "Лет активности", years_covered or None,
+                 "От первой до последней публикации",
+                 available=bool(years_covered), unit="лет"),
+            card("journals_count", "Журналов",
+                 len({p.journal_name for p in publications if p.journal_name}),
+                 "Уникальных изданий"),
+        ]
+        return {
+            "author": self._full_name(author),
+            "author_id": author.author_elibrary_id,
+            "cards": cards,
+            "coverage": {
+                "publications_total": total,
+                "with_year": coverage.get("with_year", 0),
+                "with_journal": coverage.get("with_journal", 0),
+                "with_pages": coverage.get("with_pages", 0),
+            },
+        }
+
+    @staticmethod
+    def build_dynamics(publications_chart: ChartSeries | None,
+                       citations_chart: ChartSeries | None) -> dict:
+        """График динамики публикаций по годам.
+
+        Кроме числа работ за год отдаём накопительный итог — на графике он
+        показывает рост, а не только «яму» в неудачный год.
+        """
+        labels = list(publications_chart.labels) if publications_chart else []
+        values = list(publications_chart.values) if publications_chart else []
+        cumulative: list[int] = []
+        running = 0
+        for value in values:
+            running += int(value or 0)
+            cumulative.append(running)
+
+        citations = list(citations_chart.values) if citations_chart else []
+        # Оси графиков могут не совпадать по годам — выравниваем по годам
+        # динамики публикаций, иначе точки «съедут» на один год.
+        citation_by_year = {}
+        if citations_chart:
+            citation_by_year = dict(zip(citations_chart.labels, citations_chart.values))
+        citations = [int(citation_by_year.get(label, 0)) for label in labels]
+
+        return {
+            "type": "line",
+            "title": "Динамика публикаций по годам",
+            "x_label": "Год",
+            "y_label": "Публикаций",
+            "labels": labels,
+            "values": values,
+            "series": [
+                {"name": "За год", "data": values, "type": "bar"},
+                {"name": "Накопительно", "data": cumulative, "type": "line"},
+            ],
+            "citations": citations,
+            "total": sum(int(v or 0) for v in values),
+            "available": bool(labels),
+        }
+
+    @staticmethod
+    def build_table(key: str, title: str, chart: ChartSeries | None,
+                    columns: tuple[str, str]) -> dict:
+        """Таблица топа: и ``rows`` для отрисовки, и ``labels/values``.
+
+        Дублирование сделано намеренно: одни клиенты рисуют таблицу из
+        ``rows``, другие сразу строят горизонтальную диаграмму по
+        ``labels``/``values``.
+        """
+        labels = list(chart.labels) if chart else []
+        values = [int(v or 0) for v in (chart.values if chart else [])]
+        rows = [
+            {columns[0]: label, columns[1]: value, "rank": rank}
+            for rank, (label, value) in enumerate(zip(labels, values), start=1)
+        ]
+        return {
+            "type": "table",
+            "title": title,
+            "columns": [
+                {"key": "rank", "title": "№"},
+                {"key": columns[0], "title": "Название"},
+                {"key": columns[1], "title": "Публикаций"},
+            ],
+            "rows": rows,
+            "labels": labels,
+            "values": values,
+            "available": bool(rows),
         }
 
     def summary(self, author: Author, publications: Iterable[Publication]) -> dict:

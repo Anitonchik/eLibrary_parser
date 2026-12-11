@@ -53,7 +53,9 @@ class Publication(Base):
 
     id = Column(ID_TYPE, primary_key=True, autoincrement=True)
     elibrary_id = Column(BigInteger, unique=True, nullable=False, comment="eLIBRARY ID")
-    edn = Column(String(10), nullable=True, unique=True)
+    # EDN — короткий код eLIBRARY, но исторически в это поле попадал
+    # текст ячейки. 50 символов с запасом исключают отказ вставки.
+    edn = Column(String(50), nullable=True, unique=True)
     doi = Column(String(255), nullable=True, unique=True)
     name = Column(String(255), nullable=False)
     type = Column(String(255), nullable=False, comment="journal_article / book / patent / thesis")

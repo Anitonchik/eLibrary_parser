@@ -24,6 +24,7 @@ from app.models.db import (
     PublicationAuthor, Keyword, PublicationKeyword, ParsedReference,
 )
 from app.parser.publication_parser import PublicationParser, RawPublication, RawAuthor
+from app.services.field_limits import clamp, normalize_edn, publication_values
 from app.services.name_normalizer import (
     complete_name,
     looks_like_person_name,
@@ -114,8 +115,9 @@ class ParseService:
 
     def _find_existing(self, raw: RawPublication) -> Publication | None:
         conditions = [Publication.elibrary_id == raw.elibrary_id]
-        if raw.edn:
-            conditions.append(Publication.edn == raw.edn)
+        edn = clamp(normalize_edn(raw.edn), "edn")
+        if edn:
+            conditions.append(Publication.edn == edn)
         if raw.doi:
             conditions.append(Publication.doi == raw.doi)
         matches = self.db.query(Publication).filter(or_(*conditions)).all()
@@ -128,19 +130,10 @@ class ParseService:
         # journal_name / volume / issue / pages — колонки основной таблицы.
         # У книг, патентов и диссертаций этих полей нет, поэтому они остаются
         # пустыми: объём («Число страниц») и ISBN идут в publication_details.
-        is_journal = (raw.pub_type or "") == "journal_article"
-        pub = Publication(
-            elibrary_id=raw.elibrary_id, edn=raw.edn or None, doi=raw.doi or None,
-            name=(raw.title or f"Публикация {raw.elibrary_id}")[:255],
-            type=raw.pub_type or "unknown", language=raw.language or None,
-            year=raw.year or None, annotation=raw.annotation_ru[:5000] or None,
-            journal_name=(raw.journal_name[:255] or None) if is_journal else None,
-            volume=(raw.volume or None) if is_journal else None,
-            issue=(raw.issue or None) if is_journal else None,
-            pages=(raw.pages or None) if is_journal else None,
-            citations_rinc=max(0, raw.citations_rinc or 0),
-            citations_core=max(0, raw.citations_core or 0),
-        )
+        #
+        # Значения приводятся к длинам колонок: длинный EDN/название не
+        # должны ронять вставку с StringDataRightTruncation.
+        pub = Publication(**publication_values(raw))
         self.db.add(pub)
         self.db.flush()
         details = self._build_details_payload(raw)
@@ -173,17 +166,14 @@ class ParseService:
         return details
 
     def _update_pub(self, pub: Publication, raw: RawPublication, main_author: Author) -> None:
-        pub.edn = raw.edn or pub.edn
-        pub.doi = raw.doi or pub.doi
-        pub.name = (raw.title or pub.name)[:255]
-        pub.type = raw.pub_type or pub.type
-        pub.language = raw.language or pub.language
-        pub.year = raw.year or pub.year
-        pub.annotation = raw.annotation_ru[:5000] or pub.annotation
-        pub.journal_name = raw.journal_name[:255] or pub.journal_name
-        pub.volume = raw.volume or pub.volume
-        pub.issue = raw.issue or pub.issue
-        pub.pages = raw.pages or pub.pages
+        # Обновляем только те поля, где появилось значение: пустое не должно
+        # затирать уже сохранённое. Длины проверяются так же, как при вставке.
+        values = publication_values(raw)
+        for field in ("edn", "doi", "name", "type", "language", "year",
+                      "annotation", "journal_name", "volume", "issue", "pages"):
+            value = values.get(field)
+            if value not in (None, "") and field in Publication.__table__.columns:
+                setattr(pub, field, value)
         pub.citations_rinc = max(0, raw.citations_rinc or 0)
         pub.citations_core = max(0, raw.citations_core or 0)
         payload = self._build_details_payload(raw)

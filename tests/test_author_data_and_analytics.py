@@ -487,3 +487,134 @@ def test_cleanup_keeps_author_with_id_even_if_name_odd(tmp_path):
 
     db.close()
     engine.dispose()
+
+
+# ═════════════════════════════════════════════════════════════════════
+#  Блоки экрана аналитики (ТЗ): карточка, динамика, таблицы топов
+# ═════════════════════════════════════════════════════════════════════
+
+def test_widgets_are_built_for_single_author(tmp_path):
+    """Аналитика считается по одному автору, а не по всей базе."""
+    engine, db = _session(tmp_path, "widgets.db")
+    author = _seed(db)
+    other = Author(author_elibrary_id=777, last_name="Другой", name="Автор")
+    db.add(other)
+    db.commit()
+
+    report = AnalyticsService(db).author_report(author)
+    widgets = report["widgets"]
+
+    assert widgets["author"]["author_id"] == author.author_elibrary_id
+    assert widgets["author"]["author_name"] == "Мошкин Михаил Павлович"
+    assert widgets["author"]["is_selected_author"] is True
+    # Данные другого автора не подмешались.
+    assert report["summary"]["publications_count"] == 5
+
+    db.close()
+    engine.dispose()
+
+
+def test_metrics_card_contains_bibliometrics(tmp_path):
+    engine, db = _session(tmp_path, "metrics.db")
+    author = _seed(db)
+    metrics = AnalyticsService(db).author_report(author)["widgets"]["metrics"]
+
+    values = {card["key"]: card["value"] for card in metrics["cards"]}
+    assert values["publications_count"] == 5
+    assert values["citations_count"] == 23
+    assert values["h_index"] == 3
+    assert values["average_citations"] == 4.6
+    assert values["first_year"] == 2019
+    assert values["last_year"] == 2023
+
+    # У каждой плашки есть подпись и признак доступности.
+    for card in metrics["cards"]:
+        assert set(card) >= {"key", "title", "value", "hint", "available"}
+
+    db.close()
+    engine.dispose()
+
+
+def test_missing_metric_is_marked_unavailable_not_zero(tmp_path):
+    """«Нет данных» и «ноль» — разные вещи, фронт не должен их путать."""
+    engine, db = _session(tmp_path, "no_year.db")
+    author = Author(author_elibrary_id=50, last_name="Безгода", name="Автор")
+    db.add(author)
+    db.flush()
+    publication = Publication(elibrary_id=1, name="Без года", type="journal_article")
+    db.add(publication)
+    db.flush()
+    db.add(PublicationAuthor(publication_id=publication.id, author_id=author.id,
+                             author_order=1))
+    db.commit()
+
+    cards = {c["key"]: c for c in
+             AnalyticsService(db).author_report(author)["widgets"]["metrics"]["cards"]}
+    assert cards["first_year"]["available"] is False
+    assert cards["first_year"]["value"] is None
+    # А количество публикаций — реальный ноль, он доступен.
+    assert cards["publications_count"]["value"] == 1
+
+    db.close()
+    engine.dispose()
+
+
+def test_dynamics_has_cumulative_and_aligned_citations(tmp_path):
+    engine, db = _session(tmp_path, "dynamics.db")
+    author = _seed(db)
+    dynamics = AnalyticsService(db).author_report(author)["widgets"]["publication_dynamics"]
+
+    assert dynamics["available"] is True
+    assert dynamics["labels"] == ["2019", "2020", "2021", "2022", "2023"]
+    assert dynamics["values"] == [1, 1, 1, 0, 1]
+    # Накопительный итог: 1, 2, 3, 3, 4.
+    cumulative = dynamics["series"][1]["data"]
+    assert cumulative == [1, 2, 3, 3, 4]
+    # Цитирования выровнены по тем же годам, а не по своей оси.
+    assert len(dynamics["citations"]) == len(dynamics["labels"])
+    assert dynamics["citations"][0] == 10  # 2019: единственная статья, 10 цитирований
+
+    db.close()
+    engine.dispose()
+
+
+def test_top_tables_have_rows_and_chart_data(tmp_path):
+    engine, db = _session(tmp_path, "tables.db")
+    author = _seed(db)
+    widgets = AnalyticsService(db).author_report(author)["widgets"]
+
+    journals = widgets["top_journals"]
+    assert journals["available"] is True
+    assert journals["type"] == "table"
+    assert journals["rows"][0]["journal"] == "Журнал 1"
+    assert journals["rows"][0]["publications"] == 2
+    assert journals["rows"][0]["rank"] == 1
+    # Те же данные для горизонтальной диаграммы.
+    assert journals["labels"][0] == "Журнал 1"
+
+    coauthors = widgets["top_coauthors"]
+    assert coauthors["available"] is True
+    names = [row["coauthor"] for row in coauthors["rows"]]
+    # Сам автор не считается своим соавтором.
+    assert "Мошкин Михаил Павлович" not in names
+    assert "Петров Пётр Петрович" in names
+
+    db.close()
+    engine.dispose()
+
+
+def test_empty_author_widgets_are_available_but_empty(tmp_path):
+    engine, db = _session(tmp_path, "empty_widgets.db")
+    author = Author(author_elibrary_id=321, last_name="Пустой", name="Автор")
+    db.add(author)
+    db.commit()
+
+    report = AnalyticsService(db).author_report(author)
+    widgets = report["widgets"]
+    assert widgets["publication_dynamics"]["available"] is False
+    assert widgets["publication_dynamics"]["labels"] == []
+    assert widgets["top_coauthors"]["rows"] == []
+    assert widgets["metrics"]["cards"][0]["value"] == 0
+
+    db.close()
+    engine.dispose()

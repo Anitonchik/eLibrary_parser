@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, Tag
 
 from app.parser.author_resolver import AuthorLinkResolver, AuthorRef
+from app.services.field_limits import normalize_edn
 from app.services.name_normalizer import looks_like_person_name, to_cyrillic_name
 
 # Selenium is deliberately not imported at module load time. The parser can be
@@ -468,7 +469,9 @@ class PublicationParser:
             elif re.search(r"\bEDN\b", text, re.I):
                 a = td.find("a")
                 value = a.get_text(strip=True) if a else re.sub(r".*\bEDN\s*:?\s*", "", text, flags=re.I)
-                raw.edn = clean_text(value)
+                # EDN — короткий код. Если из разметки пришёл текст ячейки,
+                # нормализация отбросит мусор, и вставка в varchar не упадёт.
+                raw.edn = normalize_edn(clean_text(value))
 
         # DOI — встречается не всегда
         doi_text = self._find_font_after_label(soup, "DOI:")

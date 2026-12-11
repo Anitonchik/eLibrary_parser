@@ -72,7 +72,8 @@ def test_publication_parser_extracts_core_fields():
     assert raw.elibrary_id == 777
     assert raw.edn == "EDN777"
     assert raw.title == "Тестовое название статьи"
-    assert raw.authors == ["ИВАНОВ И.И."]
+    # ФИО приводится к обычному регистру и хранится кириллицей.
+    assert raw.authors == ["Иванов И.И."]
     assert raw.keywords == ["тестовое ключевое слово"]
     assert raw.annotation_ru == "Тестовая аннотация."
     assert raw.citations_rinc == 9

@@ -11,6 +11,12 @@ class Settings(BaseSettings):
     parsing_delay_min: float = 2.5
     parsing_delay_max: float = 4.0
     max_retry_attempts: int = 3
+    # Определение eLIBRARY ID авторов по всплывающей подсказке.
+    # Отключается (ELIBRARY_RESOLVE_AUTHOR_IDS=false), если сайт изменил
+    # разметку плашки: тогда авторы сопоставляются по кириллическому ФИО.
+    elibrary_resolve_author_ids: bool = True
+    # Сколько секунд ждать появления подсказки после наведения курсора.
+    author_hover_wait: float = 2.0
     browser_headless: bool = True
     browser_timeout: int = 30
     chrome_binary: str | None = None

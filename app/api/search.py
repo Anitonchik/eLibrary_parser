@@ -117,7 +117,9 @@ def select_author(body: AuthorSelectRequest, request: Request,
                 settings.parsing_delay_min,
                 settings.parsing_delay_max,
                 settings.max_retry_attempts,
+                resolve_author_ids=settings.elibrary_resolve_author_ids,
             )
+            parser.HOVER_WAIT = settings.author_hover_wait
             parse_result = ParseService(db, parser).run(
                 author.author_elibrary_id, author_name=author_name
             )

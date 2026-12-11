@@ -13,6 +13,9 @@ from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field
 from bs4 import BeautifulSoup, Tag
 
+from app.parser.author_resolver import AuthorLinkResolver, AuthorRef
+from app.services.name_normalizer import to_cyrillic_name
+
 # Selenium is deliberately not imported at module load time. The parser can be
 # unit-tested against HTML fixtures and the API can start without Chrome.
 class By:
@@ -27,6 +30,19 @@ logger = logging.getLogger(__name__)
 #  DTO: сырая публикация до нормализации
 # ─────────────────────────────────────────────────────────────────────
 @dataclass
+class RawAuthor:
+    """Автор публикации с eLIBRARY ID профиля (если его удалось определить)."""
+    full_name: str = ""              # всегда кириллицей
+    elibrary_id: int | None = None   # ID профиля eLIBRARY / SCIENCE INDEX
+
+    @property
+    def cache_key(self) -> str:
+        from app.services.name_normalizer import name_key
+        surname, first, middle = name_key(self.full_name)
+        return f"{surname}|{first}|{middle}"
+
+
+@dataclass
 class RawPublication:
     elibrary_id: int = 0
     edn: str = ""
@@ -38,6 +54,7 @@ class RawPublication:
     annotation_ru: str = ""
     annotation_en: str = ""       # патенты содержат обе
     authors: List[str] = field(default_factory=list)
+    author_records: List[RawAuthor] = field(default_factory=list)
     affiliations: List[str] = field(default_factory=list)
     # --- журнал ---
     journal_name: str = ""
@@ -50,6 +67,10 @@ class RawPublication:
     place: str = ""
     total_pages: str = ""
     series: str = ""
+    # --- диссертация ---
+    dissertation_degree: str = ""
+    dissertation_speciality: str = ""
+    dissertation_defense_date: str = ""
     # --- патент ---
     patent_number: str = ""
     patent_office: str = ""
@@ -66,6 +87,68 @@ class RawPublication:
     raw_references: List[str] = field(default_factory=list)
     citations_rinc: int = 0
     citations_core: int = 0
+
+
+# ─────────────────────────────────────────────────────────────────────
+#  Регулярные выражения для «страничных» значений
+# ─────────────────────────────────────────────────────────────────────
+#: Страницы: «10-20», «С. 52-60», «e0180739», «1247-1248».
+PAGES_VALUE_RE = re.compile(
+    r"^(?:[Сс]\.?\s*)?[A-Za-zА-Яа-я]?\d{1,6}\s*[-–—]\s*[A-Za-zА-Яа-я]?\d{1,6}$|"
+    r"^(?:[Сс]\.?\s*)?\d{1,6}$|"
+    r"^[A-Za-z]?\d{3,7}$"
+)
+#: Том / номер: короткое значение. Диапазон страниц сюда попадать не должен,
+#: поэтому дефисные формы запрещены (бывает только «Т. 5» или «№ 12»).
+VOLUME_VALUE_RE = re.compile(r"^(?:[Тт]\.?\s*)?[\dA-Za-zА-Яа-я]{1,10}$")
+ISSUE_VALUE_RE = re.compile(r"^(?:[№Nn]o?\.?\s*|[Вв]ып\.?\s*)?[\dA-Za-zА-Яа-я]{1,10}$")
+TOTAL_PAGES_RE = re.compile(r"^\d{1,6}$")
+ISBN_RE = re.compile(r"^(?:ISBN[\s:]*)?[\d\-Xx\s]{10,25}$", re.I)
+
+
+def _looks_like_page_range(text: str) -> bool:
+    """«52-60», «411-420», «С. 1247-1248» — это страницы, а не том."""
+    return bool(re.search(r"\d\s*[-–—]\s*\d", text))
+
+
+def is_pages_value(value: str) -> bool:
+    """Проверяет, что значение действительно похоже на диапазон страниц."""
+    text = clean_text(value)
+    if not text or len(text) > 40:
+        return False
+    if re.search(r"[Тт]\.|[№]|\b19\d{2}\b|\b20\d{2}\b", text):
+        return False
+    # Значение не должно быть склейкой нескольких полей одной строки.
+    if text.count(".") > 1 or text.count("№") > 0:
+        return False
+    return bool(PAGES_VALUE_RE.match(text))
+
+
+def is_volume_value(value: str) -> bool:
+    text = clean_text(value)
+    if not text or len(text) > 20:
+        return False
+    if re.search(r"[Сс]\.|страниц|ISBN|\b19\d{2}\b|\b20\d{2}\b", text):
+        return False
+    if _looks_like_page_range(text):
+        return False
+    return bool(VOLUME_VALUE_RE.match(text))
+
+
+def is_issue_value(value: str) -> bool:
+    text = clean_text(value)
+    if not text or len(text) > 20:
+        return False
+    if re.search(r"[Сс]\.|страниц|ISBN|\b19\d{2}\b|\b20\d{2}\b", text):
+        return False
+    if _looks_like_page_range(text):
+        return False
+    return bool(ISSUE_VALUE_RE.match(text))
+
+
+def normalize_author_name(name: str) -> str:
+    """Приводит имя автора к кириллическому виду «Фамилия И.О.»."""
+    return to_cyrillic_name(name)
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -94,14 +177,23 @@ class PublicationParser:
     MIN_DELAY = 2.5
     MAX_DELAY = 4.0
     MAX_RETRIES = 3
+    #: Сколько ждать появления плашки после наведения на автора.
+    HOVER_WAIT = 2.0
+    #: Пауза между наведениями, чтобы не «долбить» сайт.
+    HOVER_PAUSE = 0.35
 
     def __init__(self, browser, min_delay: float = 2.5,
-                 max_delay: float = 4.0, max_retries: int = 3):
+                 max_delay: float = 4.0, max_retries: int = 3,
+                 resolve_author_ids: bool = True,
+                 author_id_cache: Dict[str, int] | None = None):
         self.browser = browser
         self.MIN_DELAY = max(0.0, min_delay)
         self.MAX_DELAY = max(self.MIN_DELAY, max_delay)
         self.MAX_RETRIES = max(1, max_retries)
         self.last_failure_reason: str | None = None
+        self.resolve_author_ids = resolve_author_ids
+        # Сквозной кэш «ФИО → eLIBRARY ID» на все публикации одного сеанса.
+        self.author_id_cache: Dict[str, int] = author_id_cache if author_id_cache is not None else {}
 
     # ═══════════════════════════════════════════════════════════════
     #  ПУБЛИЧНЫЕ МЕТОДЫ
@@ -208,6 +300,19 @@ class PublicationParser:
 
         # 4. Авторы + аффилиации
         raw.authors, raw.affiliations = self._parse_authors(soup)
+
+        # 4a. eLIBRARY ID каждого автора: наводим курсор на плашку автора.
+        #     Фамилии далее везде хранятся кириллицей, а сопоставление
+        #     соавторов между статьями идёт по ID профиля, а не по написанию.
+        author_ids: Dict[str, int] = {}
+        author_refs: Dict[str, "AuthorRef"] = {}
+        if self.resolve_author_ids and raw.authors:
+            author_ids = self._resolve_author_ids(
+                raw.authors, cache=self.author_id_cache, details=author_refs
+            )
+        raw.author_records = self._build_author_records(raw.authors, author_ids, author_refs)
+        # Список имён всегда кириллический и без дублей одного человека.
+        raw.authors = [record.full_name for record in raw.author_records]
 
         # 5. Специфичные поля по типу
         self._parse_type_specific(soup, raw)
@@ -386,6 +491,11 @@ class PublicationParser:
                   <b><font color="#00008f">КАЧАЛОВ&nbsp;Б.А.</font></b>
                 </div>
         Аффилиации: <span class="help1 pointer"><font color="#00008f">...</font></span>
+
+        Возвращает два списка: имена (всегда кириллицей) и аффилиации.
+        Идентификаторы профилей eLIBRARY определяет
+        :class:`app.parser.author_resolver.AuthorLinkResolver` — они требуют
+        наведения курсора и доступны только через браузер.
         """
         authors: List[str] = []
         affiliations: List[str] = []
@@ -396,14 +506,14 @@ class PublicationParser:
         ):
             font = div.find("font", color="#00008f")
             if font:
-                name = clean_text(font.get_text())
+                name = normalize_author_name(clean_text(font.get_text()))
                 if name and name not in authors:
                     authors.append(name)
 
         # Резервный вариант: ссылки на профили авторов, если изменился inline-block.
         if not authors:
             for anchor in soup.find_all("a", href=re.compile(r"author_profile\.asp\?authorid=\d+", re.I)):
-                name = clean_text(anchor.get_text())
+                name = normalize_author_name(clean_text(anchor.get_text()))
                 if name and name not in authors:
                     authors.append(name)
 
@@ -416,6 +526,54 @@ class PublicationParser:
                     affiliations.append(org)
 
         return authors, affiliations
+
+    def _resolve_author_ids(self, names: List[str],
+                            cache: Dict[str, int] | None = None,
+                            details: Dict[str, "AuthorRef"] | None = None) -> Dict[str, int]:
+        """Определяет eLIBRARY ID каждого автора через наведение на плашку."""
+        if not names:
+            return {}
+        try:
+            resolver = AuthorLinkResolver(
+                self.browser,
+                hover_wait=self.HOVER_WAIT,
+                pause_between=self.HOVER_PAUSE,
+            )
+            return resolver.resolve(names, cache=cache, details=details)
+        except Exception as exc:
+            logger.warning("Не удалось определить ID авторов: %s", exc)
+            return {}
+
+    def _build_author_records(self, names: List[str], ids: Dict[str, int],
+                              details: Dict[str, "AuthorRef"] | None = None) -> List[RawAuthor]:
+        """Формирует список авторов: кириллическое ФИО + eLIBRARY ID профиля.
+
+        Приоритет ФИО: полное имя из всплывающей подсказки («Мошкин Михаил
+        Павлович») → имя из карточки («МОШКИН М.П.»). Идентификатор профиля
+        один и тот же для русской и английской версии статьи, поэтому именно
+        он служит ключом дедупликации авторов.
+        """
+        records: List[RawAuthor] = []
+        seen_ids: set[int] = set()
+        details = details or {}
+        for name in names:
+            cyrillic = normalize_author_name(name)
+            author_id = ids.get(name)
+            if author_id is not None and author_id <= 0:
+                author_id = None
+            if author_id is not None:
+                if author_id in seen_ids:
+                    continue
+                seen_ids.add(author_id)
+            full_name = cyrillic
+            ref = details.get(name)
+            if ref is not None and getattr(ref, "full_name", ""):
+                candidate = normalize_author_name(ref.full_name)
+                # Полное ФИО принимаем, только если оно содержательнее инициалов.
+                if len(candidate) >= len(cyrillic):
+                    full_name = candidate
+            records.append(RawAuthor(full_name=full_name, elibrary_id=author_id))
+        return records
 
     def _parse_type_specific(self, soup: BeautifulSoup, raw: RawPublication):
         """
@@ -453,33 +611,60 @@ class PublicationParser:
                     raw.ipc = clean_text(parent_tr.get_text())
 
         elif raw.pub_type == "book":
-            raw.isbn = self._extract_after_label(target, "ISBN:")
+            isbn = self._extract_after_label(target, "ISBN:")
+            raw.isbn = clean_text(isbn)[:32]
             raw.year = extract_year(self._extract_after_label(target, "Год издания:")) or \
                        extract_year(all_text)
             raw.place = self._extract_after_label(target, "Место издания:")
-            raw.total_pages = self._extract_after_label(target, "Число страниц:")
+            # «Число страниц» — это объём книги, а не диапазон страниц статьи.
+            total_pages = self._extract_after_label(target, "Число страниц:")
+            raw.total_pages = clean_text(total_pages) if TOTAL_PAGES_RE.match(clean_text(total_pages)) else ""
             raw.publisher = self._extract_after_label(target, "Издательство:")
             # Серия
             series_a = target.find("a", href=re.compile(r"title_about_new"))
             if series_a:
                 raw.series = clean_text(series_a.get_text())
 
+        elif raw.pub_type == "thesis":
+            raw.year = extract_year(all_text)
+            raw.dissertation_degree = self._extract_after_label(target, "Ученая степень:")
+            raw.dissertation_speciality = self._extract_after_label(target, "Специальность:")
+            raw.dissertation_defense_date = self._extract_after_label(target, "Дата защиты:")
+            total_pages = self._extract_after_label(target, "Число страниц:")
+            raw.total_pages = clean_text(total_pages) if TOTAL_PAGES_RE.match(clean_text(total_pages)) else ""
+
         elif raw.pub_type == "journal_article":
             raw.year = extract_year(all_text)
-            raw.volume = self._extract_after_label(target, "Том:")
-            raw.issue = self._extract_after_label(target, "Номер:")
-            raw.pages = self._extract_after_label(target, "Страницы:") or \
-                        self._extract_after_label(target, "С.")
-            # Название журнала — ссылка на title_about_new.asp
-            journal_a = target.find("a", href=re.compile(r"title_about_new"))
-            if journal_a:
+            # Значения проверяются по формату: в «Том» и «Номер» не должны
+            # попадать страницы, год или фраза «С. 52-60» из соседнего поля.
+            raw.volume = self._extract_restricted(target, "Том:", is_volume_value)
+            raw.issue = self._extract_restricted(target, "Номер:", is_issue_value)
+            pages = self._extract_after_label(target, "Страницы:")
+            raw.pages = clean_text(pages) if pages and is_pages_value(pages) else ""
+            if not raw.pages:
+                raw.pages = self._pages_from_serial_block(soup)
+            # Название журнала — ссылка на contents.asp (в старых версиях
+            # разметки — title_about_new.asp).
+            journal_a = target.find(
+                "a", href=re.compile(r"title_about_new|contents\.asp\?id=\d+", re.I)
+            )
+            if journal_a and clean_text(journal_a.get_text()):
                 raw.journal_name = clean_text(journal_a.get_text())
-            # fallback: блок СЕРИАЛЬНОЕ ИЗДАНИЕ
             if not raw.journal_name:
                 raw.journal_name = self._extract_serial_title(soup)
+            if not raw.journal_name:
+                raw.journal_name = self._extract_journal_from_contents(soup)
 
         if not raw.year:
             raw.year = extract_year(all_text)
+
+        # Защита от «переползания» значений между полями: итоговая валидация.
+        if raw.volume and not is_volume_value(raw.volume):
+            raw.volume = ""
+        if raw.issue and not is_issue_value(raw.issue):
+            raw.issue = ""
+        if raw.pages and not is_pages_value(raw.pages):
+            raw.pages = ""
 
     def _parse_keywords(self, soup: BeautifulSoup) -> List[str]:
         """<a href="/keyword_items.asp?id=...">СТОИМОСТНАЯ ОЦЕНКА</a>"""
@@ -571,25 +756,99 @@ class PublicationParser:
 
     def _find_font_after_label(self, soup: BeautifulSoup, label: str) -> str:
         """
-        Ищет метку вида 'Тип:&nbsp;' и возвращает текст
-        ближайшего <font color="#00008f"> после неё.
+        Ищет метку вида «Тип:&nbsp;» и возвращает текст ближайшего
+        <font color="#00008f">.
+
+        Важно: метка и значение должны находиться в одной ячейке <td>.
+        Иначе «Страницы:» из второй строки таблицы подхватывает значение
+        из соседней ячейки, и в поле «Том»/«Номер» попадают страницы.
         """
-        for el in soup.find_all(string=re.compile(re.escape(label))):
-            # Идём вверх до <td>, ищем <font> внутри
+        pattern = re.compile(re.escape(label), re.I)
+        for el in soup.find_all(string=pattern):
             td = el.find_parent("td")
-            if td:
-                font = td.find("font", color="#00008f")
-                if font:
-                    return clean_text(font.get_text())
-            # Альтернатива: следующий <font>
-            nxt = el.find_next("font", color="#00008f")
-            if nxt:
-                return clean_text(nxt.get_text())
+            if td is not None:
+                value = self._value_in_cell(td, label)
+                if value:
+                    return value
+                # Метка в <td>, а значение — в следующем <td> этой же строки.
+                row = td.find_parent("tr")
+                if row is not None:
+                    cells = row.find_all("td", recursive=False)
+                    if td in cells:
+                        position = cells.index(td)
+                        for neighbour in cells[position + 1:position + 3]:
+                            font = neighbour.find("font", color="#00008f")
+                            if font is not None:
+                                candidate = clean_text(font.get_text())
+                                if candidate and not self._is_label_text(candidate):
+                                    return candidate
+                continue
+            # Метка не внутри таблицы: значение — ближайший <font> после неё,
+            # но только если это не продолжение той же подписи.
+            try:
+                next_font = el.find_next("font", color="#00008f")
+            except Exception:
+                next_font = None
+            if next_font is not None:
+                candidate = clean_text(next_font.get_text())
+                if candidate and not self._is_label_text(candidate):
+                    return candidate
+        return ""
+
+    @staticmethod
+    def _is_label_text(candidate: str) -> bool:
+        """Значение не должно быть другой подписью поля."""
+        return bool(re.fullmatch(r"[А-ЯЁA-Z][А-ЯЁа-яёA-Za-z ()]{0,40}:", candidate or ""))
+
+    def _value_in_cell(self, cell: Tag, label: str) -> str:
+        """Значение <font>, стоящее в той же ячейке после подписи ``label``."""
+        raw_html = str(cell)
+        # Отрезаем всё до подписи включительно и ищем в остатке первый <font>.
+        match = re.search(re.escape(label), raw_html, re.I)
+        if not match:
+            return ""
+        tail = BeautifulSoup(raw_html[match.end():], "html.parser")
+        font = tail.find("font", color="#00008f")
+        if font is not None:
+            candidate = clean_text(font.get_text())
+            if candidate and not self._is_label_text(candidate):
+                return candidate
         return ""
 
     def _extract_after_label(self, container: Tag, label: str) -> str:
-        """То же, но в пределах конкретного <table>."""
+        """То же, но в пределах переданного узла (таблицы или ячейки)."""
+        # Ищем только внутри контейнера, чтобы значение не приехало из
+        # соседней таблицы страницы.
         return self._find_font_after_label(container, label)
+
+    def _extract_from_own_cell(self, container: Tag, label: str) -> str:
+        """Значение подписи, взятой из той же ячейки, что и сам ``label``.
+
+        Это главная защита от «переползания»: «Страницы:» из одного ``<td>``
+        не может быть прочитано как значение «Том:» из другого.
+        """
+        pattern = re.compile(re.escape(label), re.I)
+        for text_node in container.find_all(string=pattern):
+            cell = text_node.find_parent("td")
+            if cell is None:
+                continue
+            value = self._value_in_cell(cell, label)
+            if value and not self._is_label_text(value):
+                return value
+        return ""
+
+    def _extract_restricted(self, container: Tag, label: str, validator) -> str:
+        """Извлекает значение по подписи и проверяет его формат.
+
+        eLIBRARY иногда выводит рядом подписи несколько полей, поэтому
+        «наивное» чтение первого <font> подряд может положить страницы в
+        «Том». Здесь значение принимается только если проходит ``validator``.
+        """
+        raw = self._extract_from_own_cell(container, label) or \
+            self._extract_after_label(container, label)
+        if raw and validator(raw):
+            return raw
+        return ""
 
     def _extract_serial_title(self, soup: BeautifulSoup) -> str:
         """Название журнала из блока 'СЕРИАЛЬНОЕ ИЗДАНИЕ:'."""
@@ -602,24 +861,62 @@ class PublicationParser:
                     return clean_text(a.get_text())
         return ""
 
+    def _extract_journal_from_contents(self, soup: BeautifulSoup) -> str:
+        """Название журнала из ссылки на содержание выпуска (contents.asp)."""
+        for anchor in soup.find_all("a", href=re.compile(r"contents\.asp\?id=\d+", re.I)):
+            text = clean_text(anchor.get_text())
+            if text and len(text) > 2:
+                return text
+        return ""
+
+    def _pages_from_serial_block(self, soup: BeautifulSoup) -> str:
+        """Страницы из блока «СЕРИАЛЬНОЕ ИЗДАНИЕ», если отдельного поля нет.
+
+        Ищем хвост вида «С. 52-60.» в пределах блока журнала. Ограничение
+        областью блока не даёт подхватить «Число страниц» книги или
+        «С. 1247-1248» из совсем другой таблицы.
+        """
+        marker = soup.find(string=re.compile(r"СЕРИАЛЬНОЕ ИЗДАНИЕ", re.I))
+        if not marker:
+            return ""
+        parent = marker.find_parent("table") or marker.find_parent("td")
+        if parent is None:
+            return ""
+        text = clean_text(parent.get_text(" "))
+        match = re.search(r"(?:^|\s)С\.\s*([\dA-Za-z]{1,6}\s*[-–—]\s*[\dA-Za-z]{1,6})", text)
+        if not match:
+            return ""
+        value = clean_text(match.group(1))
+        return value if is_pages_value(value) else ""
+
     def _build_extra(self, raw: RawPublication) -> Dict[str, Any]:
+        """Специфичные атрибуты для таблицы ``publication_details``.
+
+        В JSONB попадают **только** поля, которых нет среди колонок таблицы
+        ``publication``. ``journal_name``, ``volume``, ``issue``, ``pages``,
+        ``udc`` и ``year`` хранятся в основных колонках и здесь не дублируются:
+        иначе в «детали» уезжали страницы и том, которые должны лежать в
+        основной таблице.
+        """
         extra: Dict[str, Any] = {}
         if raw.pub_type == "patent":
-            for k in ("patent_number", "patent_office", "application_number",
-                       "registration_date", "publication_date", "ipc"):
-                v = getattr(raw, k, "")
-                if v:
-                    extra[k] = v
+            for key in ("patent_number", "patent_office", "application_number",
+                        "registration_date", "publication_date", "ipc"):
+                value = getattr(raw, key, "")
+                if value:
+                    extra[key] = value
         elif raw.pub_type == "book":
-            for k in ("isbn", "publisher", "place", "total_pages", "series"):
-                v = getattr(raw, k, "")
-                if v:
-                    extra[k] = v
-        elif raw.pub_type == "journal_article":
-            for k in ("journal_name", "volume", "issue", "pages", "udc"):
-                v = getattr(raw, k, "")
-                if v:
-                    extra[k] = v
+            for key in ("isbn", "publisher", "place", "total_pages", "series"):
+                value = getattr(raw, key, "")
+                if value:
+                    extra[key] = value
+        elif raw.pub_type == "thesis":
+            for key in ("dissertation_degree", "dissertation_speciality",
+                        "dissertation_defense_date", "total_pages"):
+                value = getattr(raw, key, "")
+                if value:
+                    extra[key] = value
+        # Для journal_article всё специфичное уже лежит в колонках publication.
         if raw.annotation_en:
             extra["annotation_en"] = raw.annotation_en
         return extra
